@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 2.0.0
+
+Aligns the source with Hermes's bundled Bitwarden and 1Password sources.
+
+- **Breaking:** the PAT now comes from `PROTON_PASS_ACCESS_TOKEN`, configurable
+  through `secrets.proton_pass.access_token_env`, read from the profile's own
+  fetch environment. `PROTON_PASS_PERSONAL_ACCESS_TOKEN` is no longer read; it
+  is set only on the isolated `pass-cli login` child. Rename the `.env` entry
+  when upgrading.
+- Unset the PAT variables in agent shells through Hermes's session-env API,
+  so a standalone `pass-cli` in an agent terminal is never logged in as the
+  runtime PAT.
+- Check a two-layer (in-process and on-disk) cache keyed by the PAT fingerprint
+  before running any `pass-cli` command. Warm starts spawn no `pass-cli`
+  process; previously every start missed the cache because `pass-cli info`
+  changed the session data the key was derived from.
+- Stop refreshing secrets from `register()`; Hermes re-applies plugin sources
+  after discovery, so each start fetches once instead of twice. This also drops
+  the private plugin-loader imports.
+- The cache file is `<HERMES_HOME>/proton_pass_cache.json`, where Hermes's
+  shared cache keeps it.
+- Retry `pass-cli login` and the bulk read on cold-boot timeouts or failures
+  (`retry_attempts`, `retry_backoff_seconds`).
+- Accept `HERMES_LANGFUSE_PUBLIC_KEY`, `HERMES_LANGFUSE_SECRET_KEY`, and
+  `HERMES_LANGFUSE_BASE_URL` as destinations despite the `HERMES_` reservation.
+
 ## 1.1.0
 
 - Refresh Hermes's supported secret loader immediately after directory-plugin
