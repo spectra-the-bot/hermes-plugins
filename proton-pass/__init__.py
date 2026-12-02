@@ -24,21 +24,34 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
-from agent.secret_sources._cache import CachedFetch, DiskCache
+from agent.secret_sources._cache import CachedFetch, SecretCache, fingerprint
 from agent.secret_sources.base import (
     ErrorKind,
     FetchResult,
     SecretSource,
+    get_source_environment,
     is_valid_env_name,
     run_secret_cli,
 )
 
 logger = logging.getLogger(__name__)
 
-TOKEN_ENV = "PROTON_PASS_PERSONAL_ACCESS_TOKEN"  # noqa: S105  # nosec B105
+# Bootstrap credential, read from the profile's environment like Bitwarden's BWS_ACCESS_TOKEN.
+# pass-cli itself does not read this name, so a copy that reaches an agent shell cannot silently
+# authenticate a standalone `pass-cli login`.
+DEFAULT_TOKEN_ENV = "PROTON_PASS_ACCESS_TOKEN"  # noqa: S105  # nosec B105
+# The name pass-cli reads; set only on the isolated `pass-cli login` child.
+PASS_CLI_TOKEN_ENV = "PROTON_PASS_PERSONAL_ACCESS_TOKEN"  # noqa: S105  # nosec B105
 _MIN_VERSION = (2, 1, 0)
 _DEFAULT_TIMEOUT = 30.0
 _MAX_COMMAND_TIMEOUT_SECONDS = 300.0
+_DEFAULT_RETRY_ATTEMPTS = 4
+_MAX_RETRY_ATTEMPTS = 8
+_DEFAULT_RETRY_BACKOFF_SECONDS = 0.5
+_MAX_RETRY_BACKOFF_SECONDS = 30.0
+_MAX_RETRY_DELAY_CAP_SECONDS = 4.0
+_RETRY_SLEEP_BUDGET_SECONDS = 25.0
+_MIN_RETRY_REMAINING_SECONDS = 0.5
 _MAX_CACHE_TTL_SECONDS = 30 * 24 * 60 * 60
 _MAX_FETCH_TIMEOUT_SECONDS = _MAX_COMMAND_TIMEOUT_SECONDS * 6 + 15
 _CACHE_FUTURE_SKEW_SECONDS = 5.0
@@ -152,6 +165,13 @@ _BLOCKED_ENV_PREFIXES = (
     "WGET_",
     "DOCKER_",
 )
+_ALLOWED_HERMES_SECRET_NAMES = frozenset(
+    {
+        "HERMES_LANGFUSE_PUBLIC_KEY",
+        "HERMES_LANGFUSE_SECRET_KEY",
+        "HERMES_LANGFUSE_BASE_URL",
+    }
+)
 
 
 class _Paths(NamedTuple):
@@ -179,9 +199,12 @@ def _cache_key_string(key: _CacheKey) -> str:
     return "|".join(key)
 
 
-_DISK_CACHE: DiskCache[_CacheKey] = DiskCache(
+# Hermes's two-layer secret cache, as the bundled Bitwarden source uses it: L1 holds verified
+# values in-process; L2 is the integrity-enveloped plaintext file at <home>/proton_pass_cache.json.
+_STORE: SecretCache[_CacheKey] = SecretCache(
     "proton_pass_cache.json", key_serializer=_cache_key_string
 )
+_DISK_CACHE = _STORE.disk
 
 
 def _result_error(message: str, kind: ErrorKind, binary: Path | None = None) -> FetchResult:
@@ -225,6 +248,8 @@ def _exceeds_finite_bound(value: Any, maximum: float) -> bool:
 
 def _is_blocked_env_name(name: str) -> bool:
     normalized = name.upper()
+    if normalized in _ALLOWED_HERMES_SECRET_NAMES:
+        return False
     return normalized in _BLOCKED_ENV_NAMES or normalized.startswith(_BLOCKED_ENV_PREFIXES)
 
 
@@ -426,7 +451,7 @@ def _child_env(paths: _Paths, *, token: str | None = None) -> dict[str, str]:
         "XDG_CACHE_HOME": str(paths.home / "cache"),
     }
     if token is not None:
-        env[TOKEN_ENV] = token
+        env[PASS_CLI_TOKEN_ENV] = token
     return env
 
 
@@ -723,8 +748,46 @@ def _verified_identity(
     return kind, name, None
 
 
+def _parse_positive_int(value: Any, default: int, *, maximum: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (OverflowError, TypeError, ValueError):
+        return default
+    if 1 <= parsed <= maximum:
+        return parsed
+    return default
+
+
+def _retry_delay_seconds(base_backoff: float, attempt_index: int) -> float:
+    return min(base_backoff * 2.0**attempt_index, _MAX_RETRY_DELAY_CAP_SECONDS)
+
+
+def _compute_bounded_sleep(
+    base_backoff: float,
+    attempt_index: int,
+    retry_deadline: float | None,
+) -> float | None:
+    """Return sleep duration for the next retry, or ``None`` if the deadline budget is exhausted."""
+    delay = _retry_delay_seconds(base_backoff, attempt_index)
+    if retry_deadline is None:
+        return delay
+    remaining = retry_deadline - time.monotonic()
+    if remaining <= _MIN_RETRY_REMAINING_SECONDS:
+        return None
+    return min(delay, max(0.0, remaining - _MIN_RETRY_REMAINING_SECONDS))
+
+
 def _ensure_plain_pat_session(
-    binary: Path, paths: _Paths, token: str, timeout: float
+    binary: Path,
+    paths: _Paths,
+    token: str,
+    timeout: float,
+    *,
+    retry_attempts: int = _DEFAULT_RETRY_ATTEMPTS,
+    retry_backoff: float = _DEFAULT_RETRY_BACKOFF_SECONDS,
+    retry_deadline: float | None = None,
 ) -> tuple[_SessionBinding | None, FetchResult | None]:
     """Validate/rebootstrap the owned session and return its session-tree binding."""
     before_info_digest = _session_tree_digest(paths.session)
@@ -744,18 +807,58 @@ def _ensure_plain_pat_session(
                 _write_fingerprint(paths.fingerprint, after_candidate)
             return _SessionBinding(after_candidate, existing_name), None
 
-    try:
-        _reset_session(paths)
-        login = _run(binary, ["login"], paths, timeout, token=token)
-    except RuntimeError as exc:
+    attempts = max(1, int(retry_attempts))
+    login: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(attempts):
+        try:
+            _reset_session(paths)
+            login = _run(binary, ["login"], paths, timeout, token=token)
+        except RuntimeError as exc:
+            is_timeout = "timed out" in str(exc).lower()
+            if is_timeout and attempt + 1 < attempts:
+                delay = _compute_bounded_sleep(retry_backoff, attempt, retry_deadline)
+                if delay is not None:
+                    logger.warning(
+                        "Proton Pass: pass-cli login timed out (attempt %d/%d); retrying in %.1fs",
+                        attempt + 1,
+                        attempts,
+                        delay,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
+                    continue
+            return None, _result_error(
+                str(exc),
+                ErrorKind.TIMEOUT if is_timeout else ErrorKind.BINARY_MISSING,
+                binary,
+            )
+        if login.returncode == 0:
+            break
+        if attempt + 1 < attempts:
+            delay = _compute_bounded_sleep(retry_backoff, attempt, retry_deadline)
+            if delay is None:
+                logger.warning(
+                    "Proton Pass: pass-cli login failed with exit code %d (attempt %d/%d); "
+                    "retry deadline budget exhausted",
+                    login.returncode,
+                    attempt + 1,
+                    attempts,
+                )
+                break
+            logger.warning(
+                "Proton Pass: pass-cli login failed with exit code %d (attempt %d/%d); "
+                "retrying in %.1fs",
+                login.returncode,
+                attempt + 1,
+                attempts,
+                delay,
+            )
+            if delay > 0:
+                time.sleep(delay)
+    if login is None or login.returncode != 0:
+        rc = login.returncode if login is not None else 1
         return None, _result_error(
-            str(exc),
-            ErrorKind.TIMEOUT if "timed out" in str(exc) else ErrorKind.BINARY_MISSING,
-            binary,
-        )
-    if login.returncode != 0:
-        return None, _result_error(
-            f"pass-cli login failed with exit code {login.returncode}; no secret values were read.",
+            f"pass-cli login failed with exit code {rc}; no secret values were read.",
             ErrorKind.AUTH_FAILED,
             binary,
         )
@@ -1034,23 +1137,69 @@ def _verified_cached_secrets(
     return dict(sorted(verified.items()))
 
 
+def _cached_secrets(key: _CacheKey, ttl: float, home_path: Path) -> dict[str, str] | None:
+    """Fresh values from L1, else from the validated L2 envelope (promoted into L1), else None."""
+
+    def read_disk() -> CachedFetch | None:
+        _prepare_cache(home_path, create_parent=False)
+        raw = _validated_raw_cache(_cache_file(home_path), key, ttl)
+        if raw is None:
+            return None
+        cached = _DISK_CACHE.read(key, ttl, home_path)
+        verified = None if cached is None else _verified_cached_secrets(key, cached, raw)
+        if verified is None:
+            return None
+        return CachedFetch(secrets=verified, fetched_at=raw.fetched_at)
+
+    entry = _STORE.lookup(key, ttl, home_path, read_disk=read_disk)
+    return None if entry is None else dict(entry.secrets)
+
+
+def _store_secrets(key: _CacheKey, secrets: dict[str, str], ttl: float, home_path: Path) -> None:
+    fetched_at = time.time()
+    _STORE.memory[key] = CachedFetch(secrets=dict(secrets), fetched_at=fetched_at)
+    _prepare_cache(home_path, create_parent=True)
+    _DISK_CACHE.write(
+        key,
+        CachedFetch(secrets=_cache_envelope(key, secrets, fetched_at), fetched_at=fetched_at),
+        ttl,
+        home_path,
+    )
+
+
 class ProtonPassSource(SecretSource):
     """Bulk runtime source backed by the official Proton Pass CLI."""
 
     name = "proton_pass"
     label = "Proton Pass"
     shape = "bulk"
-    api_version = 1
-
-    def override_existing(self, cfg: dict[str, Any]) -> bool:
-        return bool(isinstance(cfg, dict) and cfg.get("override_existing", False))
-
-    def protected_env_vars(self, cfg: dict[str, Any]) -> frozenset[str]:
-        return frozenset({TOKEN_ENV})
+    token_env_key = "access_token_env"  # noqa: S105  # nosec B105 -- config key name
+    default_token_env = DEFAULT_TOKEN_ENV
+    remediation_hints = {
+        ErrorKind.NOT_CONFIGURED: (
+            "Set secrets.proton_pass.vault, put a plain read-only Proton Pass PAT in "
+            "{token_env}, and enable secrets.proton_pass."
+        ),
+        ErrorKind.BINARY_MISSING: (
+            "Install Proton Pass CLI 2.1.0 or newer, or set secrets.proton_pass.binary_path."
+        ),
+        ErrorKind.AUTH_FAILED: (
+            "Provide a plain, read-only Proton Pass PAT in {token_env}; "
+            "Agent and human sessions are intentionally rejected."
+        ),
+        ErrorKind.AUTH_EXPIRED: (
+            "Provide a plain, read-only Proton Pass PAT in {token_env}; "
+            "Agent and human sessions are intentionally rejected."
+        ),
+    }
 
     def config_schema(self) -> dict[str, dict[str, Any]]:
         return {
             "enabled": {"description": "Master switch", "default": False},
+            "access_token_env": {
+                "description": "Env var holding the plain read-only Proton Pass PAT",
+                "default": DEFAULT_TOKEN_ENV,
+            },
             "vault": {"description": "Exact vault name to bulk-read", "default": ""},
             "binary_path": {
                 "description": "Absolute pass-cli path (empty = fixed-location discovery)",
@@ -1061,8 +1210,20 @@ class ProtonPassSource(SecretSource):
                 "default": _DEFAULT_TIMEOUT,
                 "maximum": _MAX_COMMAND_TIMEOUT_SECONDS,
             },
+            "retry_attempts": {
+                "description": "Total login/fetch attempts before failing "
+                "(handles cold-boot DNS/API races)",
+                "default": _DEFAULT_RETRY_ATTEMPTS,
+                "maximum": _MAX_RETRY_ATTEMPTS,
+            },
+            "retry_backoff_seconds": {
+                "description": "Initial exponential backoff delay between Proton Pass retries",
+                "default": _DEFAULT_RETRY_BACKOFF_SECONDS,
+                "maximum": _MAX_RETRY_BACKOFF_SECONDS,
+            },
             "cache_ttl_seconds": {
-                "description": "Plaintext DiskCache TTL; 0 disables all secret-value caching",
+                "description": "Secret-value cache TTL (in-process and on disk); "
+                "0 disables all secret-value caching",
                 "default": 0,
                 "maximum": _MAX_CACHE_TTL_SECONDS,
             },
@@ -1088,10 +1249,16 @@ class ProtonPassSource(SecretSource):
 
     def _fetch(self, cfg: dict[str, Any], home_path: Path) -> FetchResult:
         cfg = cfg if isinstance(cfg, dict) else {}
-        token = os.environ.get(TOKEN_ENV, "")
+        token_env = self.token_env(cfg)
+        if not is_valid_env_name(token_env):
+            return _result_error(
+                "secrets.proton_pass.access_token_env must be an environment-variable name.",
+                ErrorKind.NOT_CONFIGURED,
+            )
+        token = get_source_environment().get(token_env, "").strip()
         if not token:
             return _result_error(
-                f"secrets.proton_pass.enabled is true but {TOKEN_ENV} is not set.",
+                f"secrets.proton_pass.enabled is true but {token_env} is not set.",
                 ErrorKind.NOT_CONFIGURED,
             )
         vault = cfg.get("vault")
@@ -1168,11 +1335,34 @@ class ProtonPassSource(SecretSource):
             maximum=_MAX_CACHE_TTL_SECONDS,
             allow_zero=True,
         )
+        retry_attempts = _parse_positive_int(
+            cfg.get("retry_attempts"),
+            _DEFAULT_RETRY_ATTEMPTS,
+            maximum=_MAX_RETRY_ATTEMPTS,
+        )
+        retry_backoff = _parse_positive_float(
+            cfg.get("retry_backoff_seconds"),
+            _DEFAULT_RETRY_BACKOFF_SECONDS,
+            maximum=_MAX_RETRY_BACKOFF_SECONDS,
+            allow_zero=True,
+        )
         paths = _paths(home_path)
         try:
             _prepare_paths(paths)
         except RuntimeError as exc:
             return _result_error(str(exc), ErrorKind.INTERNAL, binary)
+
+        # Like Hermes's bundled sources, a fresh cache entry keyed by the token fingerprint answers
+        # before any CLI runs, so a warm start spawns no pass-cli process.
+        cache_key: _CacheKey = (fingerprint(token), vault, cache_format)
+        if ttl > 0:
+            try:
+                cached = _cached_secrets(cache_key, ttl, home_path)
+            except RuntimeError as exc:
+                return _result_error(str(exc), ErrorKind.INTERNAL, binary)
+            if cached is not None:
+                return FetchResult(secrets=cached, binary_path=binary)
+
         try:
             version_proc = _run(binary, ["--version"], paths, timeout)
         except RuntimeError as exc:
@@ -1200,7 +1390,9 @@ class ProtonPassSource(SecretSource):
                     timeout,
                     ttl,
                     exclude_names,
-                    cache_format,
+                    cache_key,
+                    retry_attempts=retry_attempts,
+                    retry_backoff=retry_backoff,
                 )
         except RuntimeError as exc:
             return _result_error(
@@ -1219,12 +1411,30 @@ class ProtonPassSource(SecretSource):
         timeout: float,
         ttl: float,
         exclude_names: frozenset[str],
-        cache_format: str,
+        cache_key: _CacheKey,
+        *,
+        retry_attempts: int = _DEFAULT_RETRY_ATTEMPTS,
+        retry_backoff: float = _DEFAULT_RETRY_BACKOFF_SECONDS,
     ) -> FetchResult:
-        if ttl == 0:
-            _clear_cache(home_path)
+        if ttl > 0:
+            # Another Hermes process may have refreshed the cache while this one waited.
+            cached = _cached_secrets(cache_key, ttl, home_path)
+            if cached is not None:
+                return FetchResult(secrets=cached, binary_path=binary)
+        # Expired, mismatched, malformed, absent, and opted-out (ttl == 0) entries all remove
+        # any old plaintext before the fresh bulk request begins.
+        _clear_cache(home_path)
 
-        binding, failure = _ensure_plain_pat_session(binary, paths, token, timeout)
+        retry_deadline = time.monotonic() + _RETRY_SLEEP_BUDGET_SECONDS
+        binding, failure = _ensure_plain_pat_session(
+            binary,
+            paths,
+            token,
+            timeout,
+            retry_attempts=retry_attempts,
+            retry_backoff=retry_backoff,
+            retry_deadline=retry_deadline,
+        )
         if failure is not None:
             return failure
         if binding is None:
@@ -1232,35 +1442,63 @@ class ProtonPassSource(SecretSource):
                 "The Proton Pass session could not be bound safely.", ErrorKind.INTERNAL, binary
             )
 
-        cache_key: _CacheKey = (binding.fingerprint, vault, cache_format)
-        if ttl > 0:
-            _prepare_cache(home_path, create_parent=False)
-            raw = _validated_raw_cache(_cache_file(home_path), cache_key, ttl)
-            cached = _DISK_CACHE.read(cache_key, ttl, home_path) if raw is not None else None
-            if cached is not None and raw is not None:
-                verified = _verified_cached_secrets(cache_key, cached, raw)
-                if verified is not None:
-                    return FetchResult(secrets=verified, binary_path=binary)
-            # Expired, mismatched, malformed, and absent envelopes all remove
-            # any old plaintext before the fresh bulk request begins.
-            _clear_cache(home_path)
-
-        try:
-            proc = _run(
-                binary,
-                ["item", "list", vault, "--output", "json", "--show-secrets"],
-                paths,
-                timeout,
-            )
-        except RuntimeError as exc:
+        attempts = max(1, int(retry_attempts))
+        proc: subprocess.CompletedProcess[str] | None = None
+        for attempt in range(attempts):
+            try:
+                proc = _run(
+                    binary,
+                    ["item", "list", vault, "--output", "json", "--show-secrets"],
+                    paths,
+                    timeout,
+                )
+            except RuntimeError as exc:
+                is_timeout = "timed out" in str(exc).lower()
+                if is_timeout and attempt + 1 < attempts:
+                    delay = _compute_bounded_sleep(retry_backoff, attempt, retry_deadline)
+                    if delay is not None:
+                        logger.warning(
+                            "Proton Pass: pass-cli bulk item list timed out (attempt %d/%d); "
+                            "retrying in %.1fs",
+                            attempt + 1,
+                            attempts,
+                            delay,
+                        )
+                        if delay > 0:
+                            time.sleep(delay)
+                        continue
+                return _result_error(
+                    str(exc),
+                    ErrorKind.TIMEOUT if is_timeout else ErrorKind.INTERNAL,
+                    binary,
+                )
+            if proc.returncode == 0:
+                break
+            if attempt + 1 < attempts:
+                delay = _compute_bounded_sleep(retry_backoff, attempt, retry_deadline)
+                if delay is None:
+                    logger.warning(
+                        "Proton Pass: pass-cli bulk item list failed with exit code %d "
+                        "(attempt %d/%d); retry deadline budget exhausted",
+                        proc.returncode,
+                        attempt + 1,
+                        attempts,
+                    )
+                    break
+                logger.warning(
+                    "Proton Pass: pass-cli bulk item list failed with exit code %d "
+                    "(attempt %d/%d); retrying in %.1fs",
+                    proc.returncode,
+                    attempt + 1,
+                    attempts,
+                    delay,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+        if proc is None or proc.returncode != 0:
+            rc = proc.returncode if proc is not None else 1
             return _result_error(
-                str(exc),
-                ErrorKind.TIMEOUT if "timed out" in str(exc) else ErrorKind.INTERNAL,
-                binary,
-            )
-        if proc.returncode != 0:
-            return _result_error(
-                f"pass-cli bulk item list failed with exit code {proc.returncode}; "
+                f"pass-cli bulk item list failed with exit code {rc}; "
                 "no partial values were applied.",
                 ErrorKind.INTERNAL,
                 binary,
@@ -1278,38 +1516,12 @@ class ProtonPassSource(SecretSource):
                 f"Rejected Proton Pass bulk output: {exc}.", ErrorKind.INTERNAL, binary
             )
 
-        # Cache only a complete, successfully parsed bulk response, bound to
-        # the final tree in case a legitimate CLI read updated session data.
-        binding = _refresh_session_binding(paths, token, binding.identity_name)
-        cache_key = (binding.fingerprint, vault, cache_format)
+        # Re-bind the session to its final tree in case a legitimate CLI read updated session
+        # data, so the next cache miss reuses this session instead of logging in again.
+        _refresh_session_binding(paths, token, binding.identity_name)
         if ttl > 0:
-            _prepare_cache(home_path, create_parent=True)
-            fetched_at = time.time()
-            _DISK_CACHE.write(
-                cache_key,
-                CachedFetch(
-                    secrets=_cache_envelope(cache_key, secrets, fetched_at),
-                    fetched_at=fetched_at,
-                ),
-                ttl,
-                home_path,
-            )
+            _store_secrets(cache_key, secrets, ttl, home_path)
         return FetchResult(secrets=secrets, binary_path=binary)
-
-    def remediation(self, kind: ErrorKind | None, cfg: dict[str, Any]) -> str:
-        if kind == ErrorKind.NOT_CONFIGURED:
-            return (
-                "Set secrets.proton_pass.vault, provide PROTON_PASS_PERSONAL_ACCESS_TOKEN, "
-                "and enable secrets.proton_pass."
-            )
-        if kind == ErrorKind.BINARY_MISSING:
-            return "Install Proton Pass CLI 2.1.0 or newer, or set secrets.proton_pass.binary_path."
-        if kind in (ErrorKind.AUTH_FAILED, ErrorKind.AUTH_EXPIRED):
-            return (
-                "Provide a plain, read-only Proton Pass PAT; "
-                "Agent and human sessions are intentionally rejected."
-            )
-        return super().remediation(kind, cfg)
 
     def fetch_timeout_seconds(self, cfg: dict[str, Any]) -> float:
         """Budget for lock contention plus the bounded noninteractive subprocesses."""
@@ -1327,25 +1539,39 @@ class ProtonPassSource(SecretSource):
         return min(max(parent_budget, timeout * 6 + 15), _MAX_FETCH_TIMEOUT_SECONDS)
 
 
+def _shell_scrubbed_names() -> list[str]:
+    """Token names agent shells must never inherit.
+
+    Hermes strips the bundled sources' bootstrap tokens from every spawned child, but its strip sets
+    are built before plugin sources register (NousResearch/hermes-agent#161034), so this plugin
+    unsets its own through the session-env seam. ``HERMES_*`` names stay core's and are skipped.
+    """
+    names = {DEFAULT_TOKEN_ENV, PASS_CLI_TOKEN_ENV}
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        secrets_cfg = (load_config_readonly() or {}).get("secrets")
+        section = secrets_cfg.get(ProtonPassSource.name) if isinstance(secrets_cfg, dict) else None
+        configured = ProtonPassSource().token_env(section if isinstance(section, dict) else {})
+    except Exception:  # host integration is fail-open; the default names stay covered
+        configured = ""
+    if is_valid_env_name(configured) and not configured.upper().startswith("HERMES_"):
+        names.add(configured)
+    return sorted(names)
+
+
 def register(ctx: Any) -> None:
+    # Hermes re-applies enabled plugin secret sources right after discovery, so registration
+    # fetches nothing itself.
     ctx.register_secret_source(ProtonPassSource())
 
-    # Directory plugins are discovered after Hermes's first dotenv pass.  A
-    # secret-source plugin that only registers here would therefore be too late
-    # for the discovering process itself (notably a launchd/systemd gateway):
-    # its platform and provider credentials are read later in this same
-    # process, before any child exists.  Re-run the supported dotenv loader now
-    # that the source is registered.  The registry/cache keeps this bounded and
-    # the loader is deliberately fail-open, matching normal Hermes startup.
+    register_session_env = getattr(ctx, "register_session_env", None)
+    if register_session_env is None:  # hosts without the session-env seam
+        return
+    names = _shell_scrubbed_names()
     try:
-        from hermes_cli.env_loader import load_hermes_dotenv, reset_secret_source_cache
-
-        # The core marks a HERMES_HOME applied before directory plugins are
-        # discovered. Clear that supported idempotency guard so this newly
-        # registered source participates in the discovering process.
-        reset_secret_source_cache()
-        load_hermes_dotenv()
-    except Exception:  # pragma: no cover - host integration is fail-open
+        register_session_env(names, lambda _session_id: dict.fromkeys(names))
+    except ValueError:
         logger.warning(
-            "Proton Pass source registered, but the post-registration secret refresh failed"
+            "Proton Pass: another plugin already manages %s in agent shells", ", ".join(names)
         )

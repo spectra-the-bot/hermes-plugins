@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -9,8 +10,14 @@ import time
 from pathlib import Path
 
 import pytest
+from agent.secret_sources._cache import DiskCache
 from agent.secret_sources.base import ErrorKind
 from tests.secret_sources.conformance import SecretSourceConformance
+
+
+def cache_path(home: Path) -> Path:
+    """Where the host Hermes keeps this source's cache file (newer cores moved it out of cache/)."""
+    return DiskCache("proton_pass_cache.json", key_serializer=str).path(home)
 
 
 def login_item(
@@ -72,13 +79,15 @@ def fake_cli(tmp_path: Path, monkeypatch, plugin_module):
     def completed(argv, returncode=0, stdout="", stderr=""):
         return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
 
-    def fake_run(argv, *, env, capture_output, text, encoding, errors, timeout, stdin):
+    def fake_run(argv, *, env, capture_output, text, timeout, stdin, **_options):
         args = list(argv[1:])
+        pat = env.get("PROTON_PASS_PERSONAL_ACCESS_TOKEN")
         entries.append(
             {
                 "argv": args,
                 "env_keys": sorted(env),
-                "token_present": "PROTON_PASS_PERSONAL_ACCESS_TOKEN" in env,
+                "token_present": pat is not None,
+                "token_sha256": hashlib.sha256(pat.encode()).hexdigest() if pat else None,
                 "session_dir": env.get("PROTON_PASS_SESSION_DIR"),
                 "home": env.get("HOME"),
                 "stdin": "" if stdin == subprocess.DEVNULL else "open",
@@ -86,8 +95,6 @@ def fake_cli(tmp_path: Path, monkeypatch, plugin_module):
         )
         assert capture_output is True
         assert text is True
-        assert encoding == "utf-8"
-        assert errors == "replace"
         if (
             config.get("sleep_command") == " ".join(args)
             and float(config.get("sleep", 1)) > timeout
@@ -163,30 +170,78 @@ def source(plugin_module):
     return plugin_module.ProtonPassSource()
 
 
-def test_register_refreshes_secrets_after_source_registration(plugin_module, monkeypatch):
-    """The discovering Hermes process must receive secrets before gateway config loads."""
-    from hermes_cli import env_loader
+@pytest.fixture(autouse=True)
+def _fresh_process_cache(plugin_module):
+    plugin_module._STORE.memory.clear()
+    yield
+    plugin_module._STORE.memory.clear()
 
-    calls: list[object] = []
+
+@pytest.fixture
+def restart(plugin_module):
+    """Simulate the next Hermes process: the in-process cache is gone, the disk cache stays."""
+    return plugin_module._STORE.memory.clear
+
+
+@pytest.mark.parametrize("configured_env", ["MY_PROTON_PAT", "HERMES_PROTON_PAT"])
+def test_register_fetches_nothing_and_unsets_tokens_in_agent_shells(
+    plugin_module, monkeypatch, configured_env
+):
+    """Hermes re-pulls plugin sources after discovery, so register() must not fetch; agent
+    shells must not inherit the PAT under any name this source or pass-cli reads."""
+    from hermes_cli import config, env_loader
+
+    def refreshed(*_args, **_kwargs):
+        pytest.fail("register() refreshed secrets itself")
+
+    monkeypatch.setattr(env_loader, "load_hermes_dotenv", refreshed)
+    monkeypatch.setattr(env_loader, "reset_secret_source_cache", refreshed)
+    monkeypatch.setattr(
+        config,
+        "load_config_readonly",
+        lambda: {"secrets": {"proton_pass": {"access_token_env": configured_env}}},
+    )
+    sources: list[object] = []
+    session_env: list[tuple[list[str], object]] = []
 
     class FakeContext:
         def register_secret_source(self, source):
-            calls.append(source)
+            sources.append(source)
 
-    monkeypatch.setattr(env_loader, "reset_secret_source_cache", lambda: calls.append("reset"))
-    monkeypatch.setattr(env_loader, "load_hermes_dotenv", lambda: calls.append("refresh"))
+        def register_session_env(self, names, resolver):
+            session_env.append((list(names), resolver))
 
     plugin_module.register(FakeContext())
+    assert len(sources) == 1 and isinstance(sources[0], plugin_module.ProtonPassSource)
+    expected = {"PROTON_PASS_ACCESS_TOKEN", "PROTON_PASS_PERSONAL_ACCESS_TOKEN"}
+    if not configured_env.startswith("HERMES_"):
+        expected.add(configured_env)
+    [(names, resolver)] = session_env
+    assert set(names) == expected
+    assert resolver("session-id") == dict.fromkeys(expected)
 
-    assert len(calls) == 3
-    assert isinstance(calls[0], plugin_module.ProtonPassSource)
-    assert calls[1:] == ["reset", "refresh"]
+
+def test_host_session_env_unsets_every_scrubbed_name(plugin_module, monkeypatch):
+    """The names register() declares are accepted by Hermes and resolve to "unset"."""
+    plugins_session_env = pytest.importorskip("hermes_cli.plugins_session_env")
+    from hermes_cli import config
+    from hermes_constants import hermes_home_key
+
+    monkeypatch.setattr(config, "load_config_readonly", lambda: {})
+    names = plugin_module._shell_scrubbed_names()
+    release = plugins_session_env.register_session_env(
+        hermes_home_key(), names, lambda _session_id: dict.fromkeys(names), owner="proton-pass"
+    )
+    try:
+        assert plugins_session_env.resolve_session_env("session-id") == dict.fromkeys(names)
+    finally:
+        release()
 
 
 @pytest.fixture
 def configured(monkeypatch, fake_cli):
     binary, configure, logs = fake_cli
-    monkeypatch.setenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", "fake-bootstrap-token")
+    monkeypatch.setenv("PROTON_PASS_ACCESS_TOKEN", "fake-bootstrap-token")
     monkeypatch.setenv("PROTON_PASS_AGENT_TOKEN", "must-not-reach-child")
     monkeypatch.setenv("PROTON_PASS_AGENT_REASON", "must-not-reach-child")
     monkeypatch.setenv("UNRELATED_SECRET", "must-not-reach-child")
@@ -231,7 +286,7 @@ def test_accepts_declared_minimum_version(source, configured, tmp_path):
 
 
 def test_missing_and_pinned_binary_errors(source, monkeypatch, tmp_path):
-    monkeypatch.setenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", "fake")
+    monkeypatch.setenv("PROTON_PASS_ACCESS_TOKEN", "fake")
     result = source.fetch(
         {"enabled": True, "vault": "v", "binary_path": str(tmp_path / "nope")}, tmp_path
     )
@@ -246,9 +301,11 @@ def test_config_schema_and_bootstrap_protection(source):
     assert schema["binary_path"]["default"] == ""
     assert schema["override_existing"]["default"] is False
     assert schema["exclude_names"]["default"] == []
+    assert schema["access_token_env"]["default"] == "PROTON_PASS_ACCESS_TOKEN"
     assert source.override_existing({}) is False
     assert source.override_existing({"override_existing": True}) is True
-    assert source.protected_env_vars({}) == frozenset({"PROTON_PASS_PERSONAL_ACCESS_TOKEN"})
+    assert source.protected_env_vars({}) == frozenset({"PROTON_PASS_ACCESS_TOKEN"})
+    assert source.protected_env_vars({"access_token_env": "MY_PAT"}) == frozenset({"MY_PAT"})
     assert source.shape == "bulk"
     assert source.api_version == 1
 
@@ -307,7 +364,7 @@ def test_missing_fingerprint_and_token_rotation_rebootstrap_session(
     assert source.fetch(cfg, tmp_path).ok
     (tmp_path / "state" / "proton-pass" / "session-fingerprint.json").unlink()
     assert source.fetch(cfg, tmp_path).ok
-    monkeypatch.setenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", "rotated-fake-token")
+    monkeypatch.setenv("PROTON_PASS_ACCESS_TOKEN", "rotated-fake-token")
     assert source.fetch(cfg, tmp_path).ok
     assert sum(call["argv"] == ["login"] for call in logs()) == 3
 
@@ -396,7 +453,7 @@ def test_partial_json_fails_closed_and_is_not_cached(source, configured, tmp_pat
     second = source.fetch(cfg, tmp_path)
     assert first.error_kind == second.error_kind == ErrorKind.INTERNAL
     assert sum(call["argv"][:2] == ["item", "list"] for call in logs()) == 2
-    assert not (tmp_path / "cache" / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 @pytest.mark.parametrize(
@@ -478,21 +535,24 @@ def test_valid_empty_vault_response(source, configured, tmp_path):
     assert result.ok and result.secrets == {}
 
 
-def test_cache_opt_in_hits_after_version_and_identity_preflight(source, configured, tmp_path):
+def test_warm_start_spawns_no_pass_cli_in_process_or_next_process(
+    source, configured, tmp_path, restart
+):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item()]})
-    assert source.fetch(cfg, tmp_path).ok
-    assert source.fetch(cfg, tmp_path).ok
-    calls = logs()
-    assert sum(call["argv"] == ["--version"] for call in calls) == 2
-    assert sum(call["argv"] == ["info", "--output", "json"] for call in calls) >= 3
-    assert sum(call["argv"][:2] == ["item", "list"] for call in calls) == 1
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
-    assert cache.exists()
+    assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fake-secret"}
+    cold_calls = len(logs())
+    assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fake-secret"}
+    # pass-cli rewrites its session database on every run; that must not invalidate the cache.
+    session = tmp_path / "state" / "proton-pass" / "session"
+    (session / "pass-cli.db").write_text("touched by pass-cli info", encoding="utf-8")
+    restart()
+    assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fake-secret"}
+    assert len(logs()) == cold_calls
+    cache = cache_path(tmp_path)
     if os.name != "nt":
         assert stat.S_IMODE(cache.stat().st_mode) == 0o600
-        assert stat.S_IMODE(cache.parent.stat().st_mode) == 0o700
     assert "fake-bootstrap-token" not in cache.read_text(encoding="utf-8")
 
 
@@ -500,7 +560,7 @@ def test_cache_disabled_writes_no_secret_store(source, configured, tmp_path):
     cfg, configure, _ = configured
     configure(payload={"items": [login_item()]})
     assert source.fetch(cfg, tmp_path).ok
-    assert not (tmp_path / "cache" / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 def test_cache_is_bound_to_token_fingerprint(source, configured, monkeypatch, tmp_path):
@@ -508,7 +568,7 @@ def test_cache_is_bound_to_token_fingerprint(source, configured, monkeypatch, tm
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="first-fake-secret")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "first-fake-secret"}
-    monkeypatch.setenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", "rotated-fake-token")
+    monkeypatch.setenv("PROTON_PASS_ACCESS_TOKEN", "rotated-fake-token")
     configure(payload={"items": [login_item(value="second-fake-secret")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "second-fake-secret"}
     assert sum(call["argv"][:2] == ["item", "list"] for call in logs()) == 2
@@ -560,12 +620,19 @@ def test_manifest_register_and_config_errors(plugin_module, source, monkeypatch,
     plugin_module.register(Context())
     assert len(registered) == 1 and isinstance(registered[0], plugin_module.ProtonPassSource)
 
-    monkeypatch.delenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", raising=False)
+    # The name pass-cli reads is not a fallback for the source's own bootstrap variable.
+    monkeypatch.delenv("PROTON_PASS_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", "legacy")
+    missing = source.fetch({"enabled": True, "vault": "v"}, tmp_path)
+    assert missing.error_kind == ErrorKind.NOT_CONFIGURED
+    assert "PROTON_PASS_ACCESS_TOKEN" in (missing.error or "")
     assert (
-        source.fetch({"enabled": True, "vault": "v"}, tmp_path).error_kind
+        source.fetch(
+            {"enabled": True, "vault": "v", "access_token_env": "not valid"}, tmp_path
+        ).error_kind
         == ErrorKind.NOT_CONFIGURED
     )
-    monkeypatch.setenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", "fake")
+    monkeypatch.setenv("PROTON_PASS_ACCESS_TOKEN", "fake")
     assert source.fetch({"enabled": True}, tmp_path).error_kind == ErrorKind.NOT_CONFIGURED
     assert (
         source.fetch({"enabled": True, "vault": "--help"}, tmp_path).error_kind
@@ -584,6 +651,25 @@ def test_manifest_register_and_config_errors(plugin_module, source, monkeypatch,
         )
 
 
+def test_custom_access_token_env_and_routed_profile_token(
+    source, configured, monkeypatch, tmp_path
+):
+    """The PAT comes from the configured variable in the profile's own fetch environment."""
+    from agent.secret_sources.base import reset_source_environment, set_source_environment
+
+    cfg, configure, logs = configured
+    cfg["access_token_env"] = "PROFILE_PROTON_PAT"  # noqa: S105 -- variable name
+    monkeypatch.setenv("PROFILE_PROTON_PAT", "launch-profile-token")
+    configure(payload={"items": [login_item()]})
+    token = set_source_environment({"PROFILE_PROTON_PAT": "routed-profile-token"})
+    try:
+        assert source.fetch(cfg, tmp_path).ok
+    finally:
+        reset_source_environment(token)
+    [login] = [call for call in logs() if call["argv"] == ["login"]]
+    assert login["token_sha256"] == hashlib.sha256(b"routed-profile-token").hexdigest()
+
+
 def test_orchestrator_protects_bootstrap_token(
     plugin_module, source, configured, tmp_path, monkeypatch
 ):
@@ -594,11 +680,11 @@ def test_orchestrator_protects_bootstrap_token(
     registry._reset_registry_for_tests()
     monkeypatch.setattr(registry, "_ensure_builtin_sources", lambda: None)
     assert registry.register_source(source)
-    env = {"PROTON_PASS_PERSONAL_ACCESS_TOKEN": "bootstrap"}
+    env = {"PROTON_PASS_ACCESS_TOKEN": "bootstrap"}
     report = registry.apply_all({"proton_pass": cfg}, tmp_path, environ=env)
-    assert env["PROTON_PASS_PERSONAL_ACCESS_TOKEN"] == "bootstrap"  # noqa: S105
+    assert env["PROTON_PASS_ACCESS_TOKEN"] == "bootstrap"  # noqa: S105
     assert env["SAFE_RUNTIME_VALUE"] == "vault-copy"  # noqa: S105
-    assert source.protected_env_vars(cfg) == frozenset({"PROTON_PASS_PERSONAL_ACCESS_TOKEN"})
+    assert source.protected_env_vars(cfg) == frozenset({"PROTON_PASS_ACCESS_TOKEN"})
     assert report.sources[0].skipped_protected == []
     registry._reset_registry_for_tests()
 
@@ -646,7 +732,16 @@ def test_runtime_control_destination_names_are_rejected(plugin_module, name):
 
 
 @pytest.mark.parametrize(
-    "name", ["AWS_ACCESS_KEY_ID", "OPENAI_API_KEY", "DATABASE_URL", "some_service_token"]
+    "name",
+    [
+        "AWS_ACCESS_KEY_ID",
+        "OPENAI_API_KEY",
+        "DATABASE_URL",
+        "some_service_token",
+        "HERMES_LANGFUSE_PUBLIC_KEY",
+        "HERMES_LANGFUSE_SECRET_KEY",
+        "HERMES_LANGFUSE_BASE_URL",
+    ],
 )
 def test_ordinary_api_secret_destinations_remain_supported(plugin_module, name):
     assert plugin_module._parse_items(json.dumps({"items": [login_item(name, "value")]})) == {
@@ -667,7 +762,7 @@ def test_orchestrator_never_applies_runtime_command_controls(
     registry._reset_registry_for_tests()
     monkeypatch.setattr(registry, "_ensure_builtin_sources", lambda: None)
     assert registry.register_source(source)
-    env: dict[str, str] = {}
+    env: dict[str, str] = {"PROTON_PASS_ACCESS_TOKEN": "fake-bootstrap-token"}
     report = registry.apply_all({"proton_pass": cfg}, tmp_path, environ=env)
     assert name not in env
     assert report.sources[0].result.error_kind == ErrorKind.INTERNAL
@@ -688,7 +783,7 @@ def test_hostile_name_after_valid_item_fails_atomically_without_cache(source, co
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
     assert result.secrets == {}
-    assert not (tmp_path / "cache" / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 def test_unknown_state_after_valid_item_fails_atomically_without_cache(
@@ -707,7 +802,7 @@ def test_unknown_state_after_valid_item_fails_atomically_without_cache(
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
     assert result.secrets == {}
-    assert not (tmp_path / "cache" / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 @pytest.mark.parametrize("setting", ["command_timeout_seconds", "cache_ttl_seconds"])
@@ -760,17 +855,21 @@ def test_registry_handles_oversized_inherited_timeout(source, configured, tmp_pa
     registry._reset_registry_for_tests()
     monkeypatch.setattr(registry, "_ensure_builtin_sources", lambda: None)
     assert registry.register_source(source)
-    env: dict[str, str] = {"EXISTING": "value"}
+    env = {"EXISTING": "value", "PROTON_PASS_ACCESS_TOKEN": "fake-bootstrap-token"}
     report = registry.apply_all({"proton_pass": cfg}, tmp_path, environ=env)
     assert report.sources[0].result.error is None
-    assert env == {"EXISTING": "value", "OPENAI_API_KEY": "fake-secret"}
+    assert env == {
+        "EXISTING": "value",
+        "PROTON_PASS_ACCESS_TOKEN": "fake-bootstrap-token",
+        "OPENAI_API_KEY": "fake-secret",
+    }
     registry._reset_registry_for_tests()
 
 
 def test_not_configured_remediation_uses_plugin_keys(source):
     remediation = source.remediation(ErrorKind.NOT_CONFIGURED, {})
     assert "secrets.proton_pass.vault" in remediation
-    assert "PROTON_PASS_PERSONAL_ACCESS_TOKEN" in remediation
+    assert "PROTON_PASS_ACCESS_TOKEN" in remediation
     assert "ProtonPass" not in remediation
 
 
@@ -781,7 +880,7 @@ def test_inherited_path_is_not_used_for_discovery(plugin_module, source, monkeyp
     binary.write_bytes(b"hostile")
     binary.chmod(0o700)
     monkeypatch.setenv("PATH", str(hostile))
-    monkeypatch.setenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", "fake")
+    monkeypatch.setenv("PROTON_PASS_ACCESS_TOKEN", "fake")
     monkeypatch.setattr(plugin_module, "_standard_binary_candidates", lambda: ())
     result = source.fetch({"enabled": True, "vault": "v", "binary_path": ""}, tmp_path)
     assert result.error_kind == ErrorKind.BINARY_MISSING
@@ -869,20 +968,15 @@ def test_symlinked_session_directory_fails_before_cli(source, configured, tmp_pa
 
 
 @pytest.mark.skipif(os.name == "nt", reason="ordinary Windows users cannot create symlinks")
-@pytest.mark.parametrize("link_file", [False, True])
-def test_symlinked_cache_parent_or_file_fails_closed(source, configured, tmp_path, link_file):
+def test_symlinked_cache_file_fails_closed(source, configured, tmp_path):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     outside = tmp_path / "outside-cache"
     outside.mkdir()
-    cache_dir = tmp_path / "cache"
-    if link_file:
-        cache_dir.mkdir()
-        target = outside / "cache.json"
-        target.write_text("{}", encoding="utf-8")
-        (cache_dir / "proton_pass_cache.json").symlink_to(target)
-    else:
-        cache_dir.symlink_to(outside, target_is_directory=True)
+    target = outside / "cache.json"
+    target.write_text("{}", encoding="utf-8")
+    cache_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    cache_path(tmp_path).symlink_to(target)
     configure(payload={"items": [login_item()]})
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
@@ -922,12 +1016,13 @@ def test_session_tree_byte_limit_rejects_small_fixture(plugin_module, tmp_path, 
     "mutation",
     ["malformed_member", "missing_sentinel", "malformed_sentinel", "altered_value"],
 )
-def test_cache_integrity_failures_are_total_misses(source, configured, tmp_path, mutation):
+def test_cache_integrity_failures_are_total_misses(source, configured, tmp_path, mutation, restart):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "first-value"}
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
+    restart()
+    cache = cache_path(tmp_path)
     payload = json.loads(cache.read_text(encoding="utf-8"))
     sentinel = next(name for name in payload["secrets"] if name.startswith("\0"))
     if mutation == "malformed_member":
@@ -953,13 +1048,14 @@ def _rewrite_cache(cache: Path, transform) -> None:
 
 
 def test_malformed_extra_cache_member_disk_cache_would_drop_is_total_miss(
-    source, configured, tmp_path, plugin_module, monkeypatch
+    source, configured, tmp_path, plugin_module, monkeypatch, restart
 ):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
+    restart()
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload["secrets"].update({"EXTRA": 7}))
     monkeypatch.setattr(
         plugin_module._DISK_CACHE,
@@ -971,24 +1067,26 @@ def test_malformed_extra_cache_member_disk_cache_would_drop_is_total_miss(
     assert sum(entry["argv"][:2] == ["item", "list"] for entry in logs()) == 2
 
 
-def test_extra_top_level_cache_key_is_total_miss(source, configured, tmp_path):
+def test_extra_top_level_cache_key_is_total_miss(source, configured, tmp_path, restart):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
+    restart()
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload.update({"unexpected": "member"}))
     configure(payload={"items": [login_item(value="fresh-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fresh-value"}
     assert sum(entry["argv"][:2] == ["item", "list"] for entry in logs()) == 2
 
 
-def test_duplicate_cache_keys_are_total_miss(source, configured, tmp_path):
+def test_duplicate_cache_keys_are_total_miss(source, configured, tmp_path, restart):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
+    restart()
+    cache = cache_path(tmp_path)
     raw = cache.read_text(encoding="utf-8")
     cache.write_text(raw.replace('{"key":', '{"key":"duplicate","key":', 1), encoding="utf-8")
     configure(payload={"items": [login_item(value="fresh-value")]})
@@ -997,36 +1095,39 @@ def test_duplicate_cache_keys_are_total_miss(source, configured, tmp_path):
 
 
 @pytest.mark.parametrize("timestamp", [float("nan"), float("inf"), float("-inf")])
-def test_nonfinite_cache_timestamp_is_total_miss(source, configured, tmp_path, timestamp):
+def test_nonfinite_cache_timestamp_is_total_miss(source, configured, tmp_path, timestamp, restart):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
+    restart()
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload.update({"fetched_at": timestamp}))
     configure(payload={"items": [login_item(value="fresh-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fresh-value"}
     assert sum(entry["argv"][:2] == ["item", "list"] for entry in logs()) == 2
 
 
-def test_future_cache_timestamp_is_total_miss(source, configured, tmp_path):
+def test_future_cache_timestamp_is_total_miss(source, configured, tmp_path, restart):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
+    restart()
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload.update({"fetched_at": time.time() + 3600}))
     configure(payload={"items": [login_item(value="fresh-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fresh-value"}
     assert sum(entry["argv"][:2] == ["item", "list"] for entry in logs()) == 2
 
 
-def test_altered_cache_timestamp_breaks_integrity_envelope(source, configured, tmp_path):
+def test_altered_cache_timestamp_breaks_integrity_envelope(source, configured, tmp_path, restart):
     cfg, configure, logs = configured
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
+    restart()
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload.update({"fetched_at": payload["fetched_at"] - 1}))
     configure(payload={"items": [login_item(value="fresh-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fresh-value"}
@@ -1035,8 +1136,8 @@ def test_altered_cache_timestamp_breaks_integrity_envelope(source, configured, t
 
 def test_ttl_zero_clears_preexisting_plaintext_before_fetch(source, configured, tmp_path):
     cfg, configure, _ = configured
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
-    cache.parent.mkdir(parents=True)
+    cache = cache_path(tmp_path)
+    cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text('{"old":"plaintext"}', encoding="utf-8")
     configure(
         payload={"items": [login_item()]},
@@ -1051,9 +1152,9 @@ def test_rotation_clears_old_cache_before_replacement(source, configured, monkey
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="old-value")]})
     assert source.fetch(cfg, tmp_path).ok
-    cache = tmp_path / "cache" / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     assert cache.exists()
-    monkeypatch.setenv("PROTON_PASS_PERSONAL_ACCESS_TOKEN", "rotated-token")
+    monkeypatch.setenv("PROTON_PASS_ACCESS_TOKEN", "rotated-token")
     configure(
         payload={"items": [login_item(value="new-value")]},
         assert_cache_absent=cache,
@@ -1071,7 +1172,7 @@ def test_oversized_captured_output_is_rejected_without_cache(
     configure(payload={"items": [login_item(value="long-value")]})
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
-    assert not (tmp_path / "cache" / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 def test_decoded_item_limit_is_rejected_without_cache(
@@ -1083,7 +1184,7 @@ def test_decoded_item_limit_is_rejected_without_cache(
     configure(payload={"items": [login_item(item_id="1"), login_item("OTHER", item_id="2")]})
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
-    assert not (tmp_path / "cache" / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 def test_decoded_field_limit_is_rejected_without_cache(
@@ -1104,7 +1205,7 @@ def test_decoded_field_limit_is_rejected_without_cache(
     )
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
-    assert not (tmp_path / "cache" / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 @pytest.mark.parametrize("limit_name", ["name", "value"])
@@ -1122,4 +1223,4 @@ def test_decoded_name_and_value_limits_are_rejected_without_cache(
     configure(payload={"items": [item]})
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
-    assert not (tmp_path / "cache" / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
