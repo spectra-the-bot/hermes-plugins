@@ -10,8 +10,14 @@ import time
 from pathlib import Path
 
 import pytest
+from agent.secret_sources._cache import DiskCache
 from agent.secret_sources.base import ErrorKind
 from tests.secret_sources.conformance import SecretSourceConformance
+
+
+def cache_path(home: Path) -> Path:
+    """Where the host Hermes keeps this source's cache file (newer cores moved it out of cache/)."""
+    return DiskCache("proton_pass_cache.json", key_serializer=str).path(home)
 
 
 def login_item(
@@ -183,8 +189,7 @@ def test_register_fetches_nothing_and_unsets_tokens_in_agent_shells(
 ):
     """Hermes re-pulls plugin sources after discovery, so register() must not fetch; agent
     shells must not inherit the PAT under any name this source or pass-cli reads."""
-    from hermes_cli import config, env_loader, plugins_session_env
-    from hermes_constants import hermes_home_key
+    from hermes_cli import config, env_loader
 
     def refreshed(*_args, **_kwargs):
         pytest.fail("register() refreshed secrets itself")
@@ -197,29 +202,40 @@ def test_register_fetches_nothing_and_unsets_tokens_in_agent_shells(
         lambda: {"secrets": {"proton_pass": {"access_token_env": configured_env}}},
     )
     sources: list[object] = []
-    releases = []
+    session_env: list[tuple[list[str], object]] = []
 
     class FakeContext:
         def register_secret_source(self, source):
             sources.append(source)
 
         def register_session_env(self, names, resolver):
-            releases.append(
-                plugins_session_env.register_session_env(
-                    hermes_home_key(), names, resolver, owner="proton-pass"
-                )
-            )
+            session_env.append((list(names), resolver))
 
     plugin_module.register(FakeContext())
+    assert len(sources) == 1 and isinstance(sources[0], plugin_module.ProtonPassSource)
+    expected = {"PROTON_PASS_ACCESS_TOKEN", "PROTON_PASS_PERSONAL_ACCESS_TOKEN"}
+    if not configured_env.startswith("HERMES_"):
+        expected.add(configured_env)
+    [(names, resolver)] = session_env
+    assert set(names) == expected
+    assert resolver("session-id") == dict.fromkeys(expected)
+
+
+def test_host_session_env_unsets_every_scrubbed_name(plugin_module, monkeypatch):
+    """The names register() declares are accepted by Hermes and resolve to "unset"."""
+    plugins_session_env = pytest.importorskip("hermes_cli.plugins_session_env")
+    from hermes_cli import config
+    from hermes_constants import hermes_home_key
+
+    monkeypatch.setattr(config, "load_config_readonly", lambda: {})
+    names = plugin_module._shell_scrubbed_names()
+    release = plugins_session_env.register_session_env(
+        hermes_home_key(), names, lambda _session_id: dict.fromkeys(names), owner="proton-pass"
+    )
     try:
-        assert len(sources) == 1 and isinstance(sources[0], plugin_module.ProtonPassSource)
-        expected = {"PROTON_PASS_ACCESS_TOKEN", "PROTON_PASS_PERSONAL_ACCESS_TOKEN"}
-        if not configured_env.startswith("HERMES_"):
-            expected.add(configured_env)
-        assert plugins_session_env.resolve_session_env("session-id") == dict.fromkeys(expected)
+        assert plugins_session_env.resolve_session_env("session-id") == dict.fromkeys(names)
     finally:
-        for release in releases:
-            release()
+        release()
 
 
 @pytest.fixture
@@ -437,7 +453,7 @@ def test_partial_json_fails_closed_and_is_not_cached(source, configured, tmp_pat
     second = source.fetch(cfg, tmp_path)
     assert first.error_kind == second.error_kind == ErrorKind.INTERNAL
     assert sum(call["argv"][:2] == ["item", "list"] for call in logs()) == 2
-    assert not (tmp_path / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 @pytest.mark.parametrize(
@@ -534,7 +550,7 @@ def test_warm_start_spawns_no_pass_cli_in_process_or_next_process(
     restart()
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fake-secret"}
     assert len(logs()) == cold_calls
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     if os.name != "nt":
         assert stat.S_IMODE(cache.stat().st_mode) == 0o600
     assert "fake-bootstrap-token" not in cache.read_text(encoding="utf-8")
@@ -544,7 +560,7 @@ def test_cache_disabled_writes_no_secret_store(source, configured, tmp_path):
     cfg, configure, _ = configured
     configure(payload={"items": [login_item()]})
     assert source.fetch(cfg, tmp_path).ok
-    assert not (tmp_path / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 def test_cache_is_bound_to_token_fingerprint(source, configured, monkeypatch, tmp_path):
@@ -767,7 +783,7 @@ def test_hostile_name_after_valid_item_fails_atomically_without_cache(source, co
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
     assert result.secrets == {}
-    assert not (tmp_path / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 def test_unknown_state_after_valid_item_fails_atomically_without_cache(
@@ -786,7 +802,7 @@ def test_unknown_state_after_valid_item_fails_atomically_without_cache(
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
     assert result.secrets == {}
-    assert not (tmp_path / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 @pytest.mark.parametrize("setting", ["command_timeout_seconds", "cache_ttl_seconds"])
@@ -959,7 +975,8 @@ def test_symlinked_cache_file_fails_closed(source, configured, tmp_path):
     outside.mkdir()
     target = outside / "cache.json"
     target.write_text("{}", encoding="utf-8")
-    (tmp_path / "proton_pass_cache.json").symlink_to(target)
+    cache_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
+    cache_path(tmp_path).symlink_to(target)
     configure(payload={"items": [login_item()]})
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
@@ -1005,7 +1022,7 @@ def test_cache_integrity_failures_are_total_misses(source, configured, tmp_path,
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "first-value"}
     restart()
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     payload = json.loads(cache.read_text(encoding="utf-8"))
     sentinel = next(name for name in payload["secrets"] if name.startswith("\0"))
     if mutation == "malformed_member":
@@ -1038,7 +1055,7 @@ def test_malformed_extra_cache_member_disk_cache_would_drop_is_total_miss(
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
     restart()
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload["secrets"].update({"EXTRA": 7}))
     monkeypatch.setattr(
         plugin_module._DISK_CACHE,
@@ -1056,7 +1073,7 @@ def test_extra_top_level_cache_key_is_total_miss(source, configured, tmp_path, r
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
     restart()
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload.update({"unexpected": "member"}))
     configure(payload={"items": [login_item(value="fresh-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fresh-value"}
@@ -1069,7 +1086,7 @@ def test_duplicate_cache_keys_are_total_miss(source, configured, tmp_path, resta
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
     restart()
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     raw = cache.read_text(encoding="utf-8")
     cache.write_text(raw.replace('{"key":', '{"key":"duplicate","key":', 1), encoding="utf-8")
     configure(payload={"items": [login_item(value="fresh-value")]})
@@ -1084,7 +1101,7 @@ def test_nonfinite_cache_timestamp_is_total_miss(source, configured, tmp_path, t
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
     restart()
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload.update({"fetched_at": timestamp}))
     configure(payload={"items": [login_item(value="fresh-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fresh-value"}
@@ -1097,7 +1114,7 @@ def test_future_cache_timestamp_is_total_miss(source, configured, tmp_path, rest
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
     restart()
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload.update({"fetched_at": time.time() + 3600}))
     configure(payload={"items": [login_item(value="fresh-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fresh-value"}
@@ -1110,7 +1127,7 @@ def test_altered_cache_timestamp_breaks_integrity_envelope(source, configured, t
     configure(payload={"items": [login_item(value="first-value")]})
     assert source.fetch(cfg, tmp_path).ok
     restart()
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     _rewrite_cache(cache, lambda payload: payload.update({"fetched_at": payload["fetched_at"] - 1}))
     configure(payload={"items": [login_item(value="fresh-value")]})
     assert source.fetch(cfg, tmp_path).secrets == {"OPENAI_API_KEY": "fresh-value"}
@@ -1119,7 +1136,8 @@ def test_altered_cache_timestamp_breaks_integrity_envelope(source, configured, t
 
 def test_ttl_zero_clears_preexisting_plaintext_before_fetch(source, configured, tmp_path):
     cfg, configure, _ = configured
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
+    cache.parent.mkdir(parents=True, exist_ok=True)
     cache.write_text('{"old":"plaintext"}', encoding="utf-8")
     configure(
         payload={"items": [login_item()]},
@@ -1134,7 +1152,7 @@ def test_rotation_clears_old_cache_before_replacement(source, configured, monkey
     cfg["cache_ttl_seconds"] = 60
     configure(payload={"items": [login_item(value="old-value")]})
     assert source.fetch(cfg, tmp_path).ok
-    cache = tmp_path / "proton_pass_cache.json"
+    cache = cache_path(tmp_path)
     assert cache.exists()
     monkeypatch.setenv("PROTON_PASS_ACCESS_TOKEN", "rotated-token")
     configure(
@@ -1154,7 +1172,7 @@ def test_oversized_captured_output_is_rejected_without_cache(
     configure(payload={"items": [login_item(value="long-value")]})
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
-    assert not (tmp_path / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 def test_decoded_item_limit_is_rejected_without_cache(
@@ -1166,7 +1184,7 @@ def test_decoded_item_limit_is_rejected_without_cache(
     configure(payload={"items": [login_item(item_id="1"), login_item("OTHER", item_id="2")]})
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
-    assert not (tmp_path / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 def test_decoded_field_limit_is_rejected_without_cache(
@@ -1187,7 +1205,7 @@ def test_decoded_field_limit_is_rejected_without_cache(
     )
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
-    assert not (tmp_path / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()
 
 
 @pytest.mark.parametrize("limit_name", ["name", "value"])
@@ -1205,4 +1223,4 @@ def test_decoded_name_and_value_limits_are_rejected_without_cache(
     configure(payload={"items": [item]})
     result = source.fetch(cfg, tmp_path)
     assert result.error_kind == ErrorKind.INTERNAL
-    assert not (tmp_path / "proton_pass_cache.json").exists()
+    assert not (cache_path(tmp_path)).exists()

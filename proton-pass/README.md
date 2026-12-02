@@ -75,8 +75,9 @@ sources register
 ([NousResearch/hermes-agent#161034](https://github.com/NousResearch/hermes-agent/issues/161034)),
 so the plugin unsets `PROTON_PASS_ACCESS_TOKEN`,
 `PROTON_PASS_PERSONAL_ACCESS_TOKEN`, and a configured `access_token_env` in
-session terminals through Hermes's session-env API. A configured name starting
-with `HERMES_` is reserved by Hermes and is not unset this way.
+session terminals through Hermes's session-env API, on Hermes releases that
+provide it. A configured name starting with `HERMES_` is reserved by Hermes and
+is not unset this way.
 
 With an empty `binary_path`, inherited `PATH` is deliberately ignored. On
 POSIX systems the plugin checks `~/.local/bin/pass-cli`,
@@ -153,8 +154,9 @@ file read.
 
 `cache_ttl_seconds: 0` disables secret-value caching. A positive value opts in
 to Hermes's two-layer secret cache, the one the bundled Bitwarden source uses:
-an in-process layer plus a plaintext file at
-`<HERMES_HOME>/proton_pass_cache.json` with the framework's atomic-write and
+an in-process layer plus a plaintext file in Hermes's shared cache location
+(`<HERMES_HOME>/proton_pass_cache.json`; `<HERMES_HOME>/cache/` on older
+releases) with the framework's atomic-write and
 POSIX permission semantics. The cache key is a fingerprint of the PAT, the
 vault, and the exclusion set, and it is checked before any `pass-cli` process
 runs, so a warm start spawns none. Like Bitwarden's cache, a fresh entry is
@@ -172,7 +174,7 @@ existing cache before every fetch. Treat that cache as a secret store on every
 platform.
 
 When disabling or uninstalling the plugin, revoke its PAT and manually remove
-`<HERMES_HOME>/proton_pass_cache.json` and
+`proton_pass_cache.json` (see above) and
 `<HERMES_HOME>/state/proton-pass/` if retained state is not wanted. Atomic
 unlink/replace is not guaranteed secure deletion on SSDs, snapshots, backups,
 or copy-on-write filesystems.
