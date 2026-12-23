@@ -46,12 +46,14 @@ jobs:
           trap 'rm -rf "$typecheck_dir"' EXIT
           cp proton-pass/__init__.py "$typecheck_dir/proton_pass.py"
           cp discord-provisioning/__init__.py "$typecheck_dir/discord_provisioning.py"
+          cp discord-own-threads/__init__.py "$typecheck_dir/discord_own_threads.py"
           cp -R progress-narrator "$typecheck_dir/progress_narrator"
           MYPYPATH="$GITHUB_WORKSPACE/.hermes-agent" \
             PYTHONPATH="$GITHUB_WORKSPACE/.hermes-agent" \
             uvx mypy --follow-imports=silent --ignore-missing-imports \
               "$typecheck_dir/proton_pass.py" \
-              "$typecheck_dir/discord_provisioning.py"
+              "$typecheck_dir/discord_provisioning.py" \
+              "$typecheck_dir/discord_own_threads.py"
           # Check our package without type-checking the gateway's transitive dependency graph.
           uvx mypy --follow-imports=skip --ignore-missing-imports \
               "$typecheck_dir/progress_narrator"

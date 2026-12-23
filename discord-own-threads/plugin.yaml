@@ -1,0 +1,15 @@
+manifest_version: 1
+name: discord-own-threads
+version: 1.0.0
+requires_hermes: ">=0.21.4"
+description: "Answer the bot's own Discord posts by opening a thread on them: no @mention needed, and the post is in context."
+author: spectra-the-bot
+kind: standalone
+license: MIT
+homepage: https://github.com/spectra-the-bot/hermes-plugins/tree/main/discord-own-threads
+provides_hooks:
+  - pre_gateway_dispatch
+platforms:
+  - linux
+  - macos
+  - windows
