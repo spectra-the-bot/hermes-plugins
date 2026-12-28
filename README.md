@@ -10,6 +10,7 @@ Production-ready standalone plugins for [Hermes Agent](https://github.com/NousRe
 | [Discord Provisioning](discord-provisioning/) | Safely create Discord channels and roles and manage channel permission overwrites without replacing `discord_admin`. | `spectra-the-bot/hermes-plugins/discord-provisioning` |
 | [Progress Narrator](progress-narrator/) | Brief LLM-generated progress updates through shared gateway adapters, with a separate auxiliary model and bounded activity windows. | `spectra-the-bot/hermes-plugins/progress-narrator` |
 | [Discord Own Threads](discord-own-threads/) | Answer the bot's own Discord posts by opening a thread on them, without an @mention and with the post in context. | `spectra-the-bot/hermes-plugins/discord-own-threads` |
+| [Matrix E2EE for macOS](matrix-e2ee-macos/) | Keeps Matrix end-to-end encryption packages installed on macOS across Hermes updates, with a prebuilt python-olm wheel for Apple silicon. | `spectra-the-bot/hermes-plugins/matrix-e2ee-macos` |
 
 Install a plugin subdirectory with:
 
