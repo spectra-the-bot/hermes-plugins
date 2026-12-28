@@ -1,0 +1,25 @@
+[project]
+name = "hermes-plugin-matrix-e2ee-macos"
+version = "1.1.0"
+description = "Matrix E2EE dependencies for Hermes on macOS"
+requires-python = ">=3.11"
+# Hermes gates its `matrix` / `matrix-e2ee` extras to Linux (python-olm's vendored libolm does not
+# build with Apple Clang). Declaring the packages here makes Hermes' package manager install them
+# into every dependency environment it builds.
+#
+# Deliberately unpinned: Hermes' own pins constrain these packages on every platform, so the
+# resolver lands on exactly Hermes' versions. A pin here makes the plugin unsatisfiable as soon as
+# Hermes bumps one, and `hermes update` then disables the plugin (plugins.disabled_by_update).
+#
+# python-olm comes from the prebuilt wheel in ./wheels. Hermes drops direct-URL requirements, so
+# UV_FIND_LINKS must point uv at that directory; see README.md.
+dependencies = [
+    "mautrix[encryption]; sys_platform == 'darwin'",
+    "python-olm; sys_platform == 'darwin'",
+    "aiosqlite; sys_platform == 'darwin'",
+    "asyncpg; sys_platform == 'darwin'",
+    "aiohttp-socks; sys_platform == 'darwin'",
+]
+
+[tool.uv]
+package = false

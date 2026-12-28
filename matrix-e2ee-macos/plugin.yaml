@@ -1,0 +1,8 @@
+manifest_version: 1
+name: matrix-e2ee-macos
+version: 1.1.0
+description: "Dependency-only plugin: installs the Matrix E2EE packages (mautrix[encryption], python-olm) on macOS, where Hermes' matrix extras are gated to Linux. python-olm resolves from wheels/ via UV_FIND_LINKS."
+author: spectra-the-bot
+kind: standalone
+platforms:
+  - macos
